@@ -41,6 +41,7 @@ mod outlook {
     pub const SAVE: &str = include_str!("../ps/outlook_save_atts.ps1");
     pub const TEST: &str = include_str!("../ps/outlook_test.ps1");
     pub const CAL: &str = include_str!("../ps/outlook_calendar.ps1");
+    pub const ACX: &str = include_str!("../ps/outlook_aconex.ps1");
 
     #[allow(dead_code)]
     fn b64(data: &[u8]) -> String {
@@ -603,6 +604,25 @@ async fn outlook_read(since: String, folders: Vec<String>, max: u32, until: Opti
     .map_err(|e| e.to_string())?
 }
 
+/// 1.5.2: Aconex fast scan – one run over the chosen folders for the whole period; only Aconex emails are opened and handed over
+/// (emails the platform already has – `known` message ids – are skipped). Read only.
+#[cfg(desktop)]
+#[tauri::command]
+async fn outlook_aconex(since: String, until: Option<String>, folders: Vec<String>, known: Vec<String>) -> Result<String, String> {
+    let f = folders.join("\n");
+    let until = until.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let p = std::env::temp_dir().join(format!("ev_acx_known_{}_{}.txt", std::process::id(), stamp));
+        let _ = std::fs::write(&p, known.join("\n"));
+        let r = outlook::run(outlook::ACX, vec![("EV_SINCE", since), ("EV_UNTIL", until), ("EV_FOLDERS", f), ("EV_KNOWN", p.to_string_lossy().to_string())]);
+        let _ = std::fs::remove_file(&p);
+        r
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// 1.4.5: meetings in the person's own Outlook calendar between two dates (read only), so the platform can show project meetings.
 #[cfg(desktop)]
 #[tauri::command]
@@ -1113,7 +1133,7 @@ pub fn run() {
 
     // Desktop: the Outlook bridge (read only) and in-app updates.
     #[cfg(desktop)]
-    let builder = builder.invoke_handler(tauri::generate_handler![outlook_folders, outlook_read, outlook_calendar, outlook_save_atts, outlook_test, update_download, update_install, update_pending, rename_in_folder, sync_folders, keep_folders, aconex_open]);
+    let builder = builder.invoke_handler(tauri::generate_handler![outlook_folders, outlook_read, outlook_aconex, outlook_calendar, outlook_save_atts, outlook_test, update_download, update_install, update_pending, rename_in_folder, sync_folders, keep_folders, aconex_open]);
 
     // On Windows, closing the main window keeps Eight Voids running in the tray
     // (like Teams), so notifications still arrive. Quit from the tray menu.
