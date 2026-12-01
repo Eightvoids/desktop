@@ -481,6 +481,18 @@
     });
   }
 
+  /* ---------- 1.6.0: speed cache – temporary copies of Eight Voids files on the drive the company chooses
+     (Admin Control › Platform settings › Speed & cache). Only the EightVoidsCache folder is ever written or emptied. ---------- */
+  var cache = {
+    drives: function () { return T().core.invoke('cache_drives'); },
+    setup: function (drive) { return T().core.invoke('cache_setup', { drive: drive || '' }); },
+    put: function (key, buf, keep) { return T().core.invoke('cache_put', new Uint8Array(buf), { headers: { 'ev-key': key, 'ev-keep': String(Math.round(keep || 0)) } }); },
+    get: function (key) { return T().core.invoke('cache_get', { key: key }); },
+    has: function (key) { return T().core.invoke('cache_has', { key: key }); },
+    trim: function (max, keep, days) { return T().core.invoke('cache_trim', { max: Math.max(0, Math.round(max)), keep: Math.max(0, Math.round(keep)), days: Math.max(1, Math.round(days)) }); },
+    clear: function (drive) { return T().core.invoke('cache_clear', { drive: drive || '' }); }
+  };
+
   /* ---------- what the workspace and the tray menu can use ---------- */
   window.evDesktop = {
     isDesktop: true,
@@ -491,7 +503,8 @@
     folder: function () { return ready.then(function () { return S.folder ? { path: S.folder, name: S.folderName } : null; }); },
     syncFolders: syncFolders,
     keepFolders: keepFolders,
-    openOutside: openOutside
+    openOutside: openOutside,
+    cache: (T() && T().core) ? cache : null
   };
   function onTray() {
     var t = T(); if (!t || !t.event) return;

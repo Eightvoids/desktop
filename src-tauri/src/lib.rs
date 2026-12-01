@@ -1105,6 +1105,324 @@ fn setup_main(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// ---------- 1.6.0: speed cache – temporary copies of Eight Voids files on the drive the company chooses ----------
+// Only this folder is ever written or emptied: "<drive>\EightVoidsCache" (or the app's own cache folder on C:).
+// Each file starts with its own name (key), so a copy can never be mixed up with another one.
+#[cfg(desktop)]
+mod speed {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::{Duration, SystemTime};
+
+    pub const NAME: &str = "EightVoidsCache";
+    pub static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+
+    #[cfg(windows)]
+    fn wide(p: &Path) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// (free for this person, total) bytes of the drive holding `p`.
+    #[cfg(windows)]
+    pub fn space(p: &Path) -> (u64, u64) {
+        let w = wide(p);
+        let (mut a, mut t, mut f) = (0u64, 0u64, 0u64);
+        let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut a, &mut t, &mut f) };
+        if ok != 0 {
+            (a, t)
+        } else {
+            (0, 0)
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn space(p: &Path) -> (u64, u64) {
+        let out = match std::process::Command::new("df").arg("-k").arg(p).output() {
+            Ok(o) => o,
+            Err(_) => return (0, 0),
+        };
+        let s = String::from_utf8_lossy(&out.stdout);
+        if let Some(l) = s.lines().nth(1) {
+            let c: Vec<&str> = l.split_whitespace().collect();
+            if c.len() >= 4 {
+                let t = c[1].parse::<u64>().unwrap_or(0) * 1024;
+                let a = c[3].parse::<u64>().unwrap_or(0) * 1024;
+                return (a, t);
+            }
+        }
+        (0, 0)
+    }
+
+    /// The fixed (built-in) drives of this computer: ("D:", free, total). USB sticks and network drives are left out.
+    #[cfg(windows)]
+    pub fn drives() -> Vec<(String, u64, u64)> {
+        let mut out = vec![];
+        for l in b'C'..=b'Z' {
+            let root = format!("{}:\\", l as char);
+            let w = wide(Path::new(&root));
+            if unsafe { GetDriveTypeW(w.as_ptr()) } == 3 {
+                let (a, t) = space(Path::new(&root));
+                if t > 0 {
+                    out.push((format!("{}:", l as char), a, t));
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(not(windows))]
+    pub fn drives() -> Vec<(String, u64, u64)> {
+        vec![]
+    }
+
+    /// "<drive>\EightVoidsCache" on a fixed drive; the app's own cache folder (C:) when no drive is chosen or the
+    /// chosen drive is not on this computer (then `true`: fallback).
+    pub fn dir_for(app_cache: &Path, drive: &str) -> (PathBuf, bool) {
+        let d = drive.trim().to_ascii_uppercase();
+        let b = d.as_bytes();
+        if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            if drives().iter().any(|x| x.0 == d) {
+                return (PathBuf::from(format!("{}\\{}", d, NAME)), false);
+            }
+            return (app_cache.join(NAME), true);
+        }
+        (app_cache.join(NAME), false)
+    }
+
+    fn ours(p: &Path) -> bool {
+        p.file_name().map(|n| n == NAME).unwrap_or(false)
+    }
+
+    fn file_of(dir: &Path, key: &str) -> PathBuf {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in key.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let n = format!("{:016x}{:x}", h, key.len());
+        dir.join(&n[..2]).join(n)
+    }
+
+    /// Keeps one copy. Refused when it would leave less free space on the drive than the company set.
+    pub fn put(dir: &Path, key: &str, data: &[u8], keep_free: u64) -> Result<(), String> {
+        if !ours(dir) {
+            return Err("not the cache folder".into());
+        }
+        let (free, total) = space(dir);
+        if total > 0 && free < keep_free.saturating_add(data.len() as u64) {
+            return Err("full".into());
+        }
+        let f = file_of(dir, key);
+        if let Some(p) = f.parent() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        let tmp = f.with_extension("tmp");
+        {
+            use std::io::Write;
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
+            w.write_all(&(key.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+            w.write_all(key.as_bytes()).map_err(|e| e.to_string())?;
+            w.write_all(data).map_err(|e| e.to_string())?;
+            w.flush().map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&tmp, &f).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
+    }
+
+    /// A kept copy (and marks it as used now, so it is removed last).
+    pub fn get(dir: &Path, key: &str) -> Option<Vec<u8>> {
+        let f = file_of(dir, key);
+        let mut b = std::fs::read(&f).ok()?;
+        if b.len() < 4 {
+            return None;
+        }
+        let n = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+        if b.len() < 4 + n || &b[4..4 + n] != key.as_bytes() {
+            return None;
+        }
+        if let Ok(fh) = std::fs::OpenOptions::new().write(true).open(&f) {
+            let _ = fh.set_modified(SystemTime::now());
+        }
+        b.drain(..4 + n);
+        Some(b)
+    }
+
+    pub fn has(dir: &Path, key: &str) -> bool {
+        file_of(dir, key).is_file()
+    }
+
+    pub struct Stat {
+        pub used: u64,
+        pub files: u64,
+        pub removed: u64,
+        pub free: u64,
+        pub total: u64,
+    }
+
+    /// Keeps the folder within the size set and the drive above the free space set; removes copies older than the
+    /// days set. The least recently used copies go first. Gentle: a short pause every 50 removals.
+    pub fn trim(dir: &Path, max: u64, keep_free: u64, days: u64) -> Stat {
+        let mut list: Vec<(PathBuf, u64, SystemTime)> = vec![];
+        if ours(dir) {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for sub in rd.flatten() {
+                    let sp = sub.path();
+                    if !sp.is_dir() {
+                        continue;
+                    }
+                    if let Ok(rd2) = std::fs::read_dir(&sp) {
+                        for f in rd2.flatten() {
+                            if let Ok(m) = f.metadata() {
+                                if m.is_file() {
+                                    list.push((f.path(), m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        list.sort_by_key(|x| x.2);
+        let mut used: u64 = list.iter().map(|x| x.1).sum();
+        let (mut free, total) = space(dir);
+        let now = SystemTime::now();
+        let max_age = Duration::from_secs(days.max(1) * 86400);
+        let (mut removed, mut files) = (0u64, list.len() as u64);
+        for (i, (p, n, t)) in list.iter().enumerate() {
+            let age = now.duration_since(*t).unwrap_or(Duration::ZERO);
+            let stale_tmp = p.extension().map(|e| e == "tmp").unwrap_or(false) && age.as_secs() > 3600;
+            let over = used > max || (total > 0 && free < keep_free);
+            if !(age > max_age || over || stale_tmp) {
+                continue;
+            }
+            if std::fs::remove_file(p).is_ok() {
+                used = used.saturating_sub(*n);
+                free = free.saturating_add(*n);
+                removed += 1;
+                files = files.saturating_sub(1);
+            }
+            if i % 50 == 49 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Stat { used, files, removed, free, total }
+    }
+
+    /// Empties the cache folder (only a folder named EightVoidsCache).
+    pub fn clear(dir: &Path) -> Result<(), String> {
+        if !ours(dir) {
+            return Err("not the cache folder".into());
+        }
+        if dir.is_dir() {
+            std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(desktop)]
+fn speed_dir() -> Result<std::path::PathBuf, String> {
+    speed::DIR.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "speed cache not set up".to_string())
+}
+
+/// The built-in drives of this computer, for the drive choice in Settings › Speed & cache.
+#[cfg(desktop)]
+#[tauri::command]
+async fn cache_drives() -> Result<Vec<serde_json::Value>, String> {
+    let l = tauri::async_runtime::spawn_blocking(speed::drives).await.map_err(|e| e.to_string())?;
+    Ok(l.into_iter().map(|(r, a, t)| serde_json::json!({ "root": r, "free": a, "total": t })).collect())
+}
+
+/// Opens the speed cache folder on the chosen drive ("" = the app's own cache folder on C:).
+#[cfg(desktop)]
+#[tauri::command]
+async fn cache_setup(app: AppHandle, drive: String) -> Result<serde_json::Value, String> {
+    let base = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let (dir, fallback) = tauri::async_runtime::spawn_blocking(move || {
+        let (mut d, mut fb) = speed::dir_for(&base, &drive);
+        if std::fs::create_dir_all(&d).is_err() {
+            d = base.join(speed::NAME);
+            fb = true;
+            std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+        }
+        Ok::<(std::path::PathBuf, bool), String>((d, fb))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let (free, total) = speed::space(&dir);
+    *speed::DIR.lock().map_err(|e| e.to_string())? = Some(dir.clone());
+    let s = dir.to_string_lossy().to_string();
+    let drv: String = s.chars().take(2).collect();
+    Ok(serde_json::json!({ "dir": s, "drive": if drv.ends_with(':') { drv } else { String::new() }, "fallback": fallback, "free": free, "total": total }))
+}
+
+/// Keeps one copy (the file itself is the request body; its name in the "ev-key" header).
+#[cfg(desktop)]
+#[tauri::command]
+async fn cache_put(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let data = match request.body() {
+        tauri::ipc::InvokeBody::Raw(b) => b.clone(),
+        _ => return Err("raw body expected".into()),
+    };
+    let h = request.headers();
+    let key = h.get("ev-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let keep: u64 = h.get("ev-keep").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
+    if key.is_empty() || key.len() > 400 {
+        return Err("key expected".into());
+    }
+    let dir = speed_dir()?;
+    tauri::async_runtime::spawn_blocking(move || speed::put(&dir, &key, &data, keep)).await.map_err(|e| e.to_string())?
+}
+
+/// A kept copy, as raw bytes ("miss" when there is none).
+#[cfg(desktop)]
+#[tauri::command]
+async fn cache_get(key: String) -> Result<tauri::ipc::Response, String> {
+    let dir = speed_dir()?;
+    let v = tauri::async_runtime::spawn_blocking(move || speed::get(&dir, &key)).await.map_err(|e| e.to_string())?;
+    v.map(tauri::ipc::Response::new).ok_or_else(|| "miss".to_string())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn cache_has(key: String) -> Result<bool, String> {
+    let dir = speed_dir()?;
+    tauri::async_runtime::spawn_blocking(move || speed::has(&dir, &key)).await.map_err(|e| e.to_string())
+}
+
+/// Keeps the cache within the size and the free space the company set (least used copies go first).
+#[cfg(desktop)]
+#[tauri::command]
+async fn cache_trim(max: u64, keep: u64, days: u64) -> Result<serde_json::Value, String> {
+    let dir = speed_dir()?;
+    let s = tauri::async_runtime::spawn_blocking(move || speed::trim(&dir, max, keep, days)).await.map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "used": s.used, "files": s.files, "removed": s.removed, "free": s.free, "total": s.total }))
+}
+
+/// Empties the speed cache folder ("" = the one in use now) – never anything else.
+#[cfg(desktop)]
+#[tauri::command]
+async fn cache_clear(app: AppHandle, drive: String) -> Result<(), String> {
+    let base = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let cur = speed_dir().ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        let d = if drive.trim().is_empty() { cur.unwrap_or_else(|| base.join(speed::NAME)) } else { speed::dir_for(&base, &drive).0 };
+        speed::clear(&d)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -1133,7 +1451,7 @@ pub fn run() {
 
     // Desktop: the Outlook bridge (read only) and in-app updates.
     #[cfg(desktop)]
-    let builder = builder.invoke_handler(tauri::generate_handler![outlook_folders, outlook_read, outlook_aconex, outlook_calendar, outlook_save_atts, outlook_test, update_download, update_install, update_pending, rename_in_folder, sync_folders, keep_folders, aconex_open]);
+    let builder = builder.invoke_handler(tauri::generate_handler![outlook_folders, outlook_read, outlook_aconex, outlook_calendar, outlook_save_atts, outlook_test, update_download, update_install, update_pending, rename_in_folder, sync_folders, keep_folders, aconex_open, cache_drives, cache_setup, cache_put, cache_get, cache_has, cache_trim, cache_clear]);
 
     // On Windows, closing the main window keeps Eight Voids running in the tray
     // (like Teams), so notifications still arrive. Quit from the tray menu.
