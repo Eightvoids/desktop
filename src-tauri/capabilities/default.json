@@ -238,6 +238,7 @@
     "allow-update-install",
     "allow-update-pending",
     "allow-rename-in-folder",
+    "allow-trash-in-folder",
     "allow-sync-folders",
     "allow-keep-folders",
     "allow-aconex-open",

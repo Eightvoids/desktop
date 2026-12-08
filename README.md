@@ -24,6 +24,13 @@ The workspace itself (app.eightvoids.com) updates on its own – a new app is on
 
 No project data is stored in this repository.
 
+## Version 1.6.1 – a file removed in Eight Voids leaves the SharePoint folder too
+- New command `trash_in_folder`: puts ONE file of a linked folder in the Recycle Bin (Windows) or the Trash (macOS). Eight Voids
+  asks for it when the Super Admin removes a project file in the platform. Same checks as renaming: a single file, inside a
+  folder linked to Eight Voids, never a folder, never the app's own folders. Nothing is erased for good by the app; SharePoint /
+  OneDrive keep their own recycle bin as well.
+- Everything else is unchanged. The app still never deletes on its own: it only does this for files the Super Admin removed.
+
 ## Version 1.4.3 – email attachments with the same name
 - Two attachments with the same file name in one email (often image001.png in signatures and forwarded chains) were saved over each other, so one upload stopped with "the file in storage is … bytes, expected …". Now each is kept (image001 (2).png …) and uploads normally.
 - First version that checks the update signature on every laptop that has 1.4.2 or later.

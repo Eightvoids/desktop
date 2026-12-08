@@ -70,6 +70,12 @@ mod outlook {
         ps(script.to_string(), envs, "The download did not finish – check the internet connection and try again.")
     }
 
+    /// 1.6.1: runs a fixed script with its own "did not work" message (used to send a file to the Recycle Bin).
+    #[cfg(windows)]
+    pub fn run_plain_msg(script: &str, envs: Vec<(&'static str, String)>, fallback: &str) -> Result<String, String> {
+        ps(script.to_string(), envs, fallback)
+    }
+
     /// Starts a fixed script on its own (it keeps running after Eight Voids closes) – used to install an update.
     #[cfg(windows)]
     pub fn spawn_plain(script: &str, envs: Vec<(&'static str, String)>) -> Result<(), String> {
@@ -324,6 +330,63 @@ fn rename_in_folder(app: AppHandle, path: String, new_name: String) -> Result<St
     }
     std::fs::rename(&p, &to).map_err(|e| format!("Could not rename (is the file open in another program?): {}", e))?;
     Ok(to.to_string_lossy().to_string())
+}
+
+/// 1.6.1: puts ONE file of a folder linked to Eight Voids in the Recycle Bin (Windows) or the Trash (macOS). Eight Voids asks
+/// for it when the Super Admin removes a project file there, so the SharePoint folder follows. Never a folder, never a file
+/// outside the linked folders, never erased for good here: SharePoint / OneDrive keep their own recycle bin as well.
+#[cfg(desktop)]
+#[tauri::command]
+async fn trash_in_folder(app: AppHandle, path: String) -> Result<String, String> {
+    use std::path::{Component, PathBuf};
+    let p = PathBuf::from(&path);
+    if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("The file path is wrong.".into());
+    }
+    let md = std::fs::symlink_metadata(&p).map_err(|_| "The file is no longer there.".to_string())?;
+    if !md.is_file() {
+        return Err("Only a single file can be removed.".into());
+    }
+    if !app.fs_scope().is_allowed(&p) || in_app_dirs(&app, &p) {
+        return Err("Only files in the folders linked to Eight Voids can be removed.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || recycle(&p)).await.map_err(|e| e.to_string())??;
+    Ok("recycled".into())
+}
+
+/// The fixed script that sends one file to the Windows Recycle Bin (the same way File Explorer does).
+#[cfg(all(desktop, windows))]
+const RECYCLE_PS: &str = r#"$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName Microsoft.VisualBasic
+$p = $env:EV_PATH
+if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw 'The file is no longer there.' }
+[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
+if (Test-Path -LiteralPath $p) { throw 'The file is still in the folder.' }
+'ok'
+"#;
+
+#[cfg(all(desktop, windows))]
+fn recycle(p: &std::path::Path) -> Result<(), String> {
+    outlook::run_plain_msg(RECYCLE_PS, vec![("EV_PATH", p.to_string_lossy().to_string())], "The file could not be put in the Recycle Bin (is it open in another program?).").map(|_| ())
+}
+
+#[cfg(all(desktop, target_os = "macos"))]
+fn recycle(p: &std::path::Path) -> Result<(), String> {
+    let home = std::env::var("HOME").map_err(|_| "The Trash folder is missing.".to_string())?;
+    let trash = std::path::PathBuf::from(home).join(".Trash");
+    let name = p.file_name().ok_or("No file name.")?.to_string_lossy().to_string();
+    let mut to = trash.join(&name);
+    let mut n = 1;
+    while to.exists() {
+        to = trash.join(format!("{} {}", n, name));
+        n += 1;
+    }
+    std::fs::rename(p, &to).map_err(|e| format!("The file could not be moved to the Trash: {}", e))
+}
+
+#[cfg(all(desktop, not(any(windows, target_os = "macos"))))]
+fn recycle(_p: &std::path::Path) -> Result<(), String> {
+    Err("Removing files works on Windows and macOS.".into())
 }
 
 /// Remembers (or forgets) an update to install when Eight Voids is quit.
@@ -1451,7 +1514,7 @@ pub fn run() {
 
     // Desktop: the Outlook bridge (read only) and in-app updates.
     #[cfg(desktop)]
-    let builder = builder.invoke_handler(tauri::generate_handler![outlook_folders, outlook_read, outlook_aconex, outlook_calendar, outlook_save_atts, outlook_test, update_download, update_install, update_pending, rename_in_folder, sync_folders, keep_folders, aconex_open, cache_drives, cache_setup, cache_put, cache_get, cache_has, cache_trim, cache_clear]);
+    let builder = builder.invoke_handler(tauri::generate_handler![outlook_folders, outlook_read, outlook_aconex, outlook_calendar, outlook_save_atts, outlook_test, update_download, update_install, update_pending, rename_in_folder, trash_in_folder, sync_folders, keep_folders, aconex_open, cache_drives, cache_setup, cache_put, cache_get, cache_has, cache_trim, cache_clear]);
 
     // On Windows, closing the main window keeps Eight Voids running in the tray
     // (like Teams), so notifications still arrive. Quit from the tray menu.
