@@ -1068,6 +1068,184 @@ fn acx_autofill(w: &tauri::Webview) {
     });
 }
 
+
+// ---------- 1.7.0: accounts – switch between Eight Voids accounts (e.g. RWN, Squad A, Eight Voids) ----------
+// Each account keeps its own sign-in: on Windows and Linux every account has its own browser profile
+// (WebView2 / WebKit data folder), so switching is one click and nobody has to sign in again.
+// The first account keeps the profile the app always used (nobody is signed out by this update).
+// Only the list (e-mail, name, company) is kept in accounts.json – never a password or a token.
+#[cfg(desktop)]
+static SWITCHING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(desktop)]
+fn acct_file(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("accounts.json"))
+}
+
+#[cfg(desktop)]
+fn acct_load(app: &AppHandle) -> serde_json::Value {
+    let v = acct_file(app)
+        .ok()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let mut o = if v.is_object() { v } else { serde_json::json!({}) };
+    if !o["list"].is_array() {
+        o["list"] = serde_json::json!([]);
+    }
+    if !o["cur"].is_string() {
+        o["cur"] = serde_json::json!("default");
+    }
+    o
+}
+
+#[cfg(desktop)]
+fn acct_save(app: &AppHandle, v: &serde_json::Value) -> Result<(), String> {
+    let f = acct_file(app)?;
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    std::fs::write(&f, serde_json::to_string_pretty(v).unwrap_or_default()).map_err(|e| e.to_string())
+}
+
+#[cfg(desktop)]
+fn acct_id_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 24 && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+/// The browser profile folder of an account ("default" = the app's own profile, as before 1.7.0).
+#[cfg(desktop)]
+fn acct_dir(app: &AppHandle, id: &str) -> Option<std::path::PathBuf> {
+    if id == "default" || !acct_id_ok(id) {
+        return None;
+    }
+    app.path().app_local_data_dir().ok().map(|d| d.join("profiles").join(id))
+}
+
+/// Separate profiles work with WebView2 (Windows) and WebKitGTK (Linux). On a Mac the page signs out and in instead
+/// (a separate sign-in store there needs macOS 14 or later).
+#[cfg(desktop)]
+fn acct_profiles() -> bool {
+    cfg!(not(target_os = "macos"))
+}
+
+#[cfg(desktop)]
+fn build_main(app: &AppHandle, id: &str) -> tauri::Result<()> {
+    let mut b = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Eight Voids")
+        .inner_size(1280.0, 800.0)
+        .min_inner_size(1000.0, 660.0)
+        .center()
+        .maximized(true)
+        .disable_drag_drop_handler()
+        .initialization_script(DESK_JS);
+    if acct_profiles() {
+        if let Some(d) = acct_dir(app, id) {
+            let _ = std::fs::create_dir_all(&d);
+            b = b.data_directory(d);
+        }
+    }
+    b.build()?;
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn account_list(app: AppHandle) -> Result<serde_json::Value, String> {
+    let mut v = acct_load(&app);
+    v["profiles"] = serde_json::json!(acct_profiles());
+    Ok(v)
+}
+
+/// The page tells the app who is signed in in the open account (e-mail, name, company) – shown in the switcher.
+#[cfg(desktop)]
+#[tauri::command]
+async fn account_remember(app: AppHandle, email: String, name: Option<String>, company: Option<String>) -> Result<(), String> {
+    let email = email.trim().to_lowercase();
+    if email.is_empty() || email.len() > 200 || !email.contains('@') {
+        return Err("no e-mail".into());
+    }
+    let clip = |s: Option<String>| s.unwrap_or_default().chars().take(120).collect::<String>();
+    let mut v = acct_load(&app);
+    let cur = v["cur"].as_str().unwrap_or("default").to_string();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let list = v["list"].as_array_mut().unwrap();
+    let entry = serde_json::json!({ "id": cur, "email": email, "name": clip(name), "company": clip(company), "at": now });
+    match list.iter_mut().find(|x| x["id"].as_str() == Some(cur.as_str())) {
+        Some(x) => *x = entry,
+        None => list.push(entry),
+    }
+    acct_save(&app, &v)
+}
+
+/// Opens another account: closes the window and opens it again with that account's own sign-in.
+/// id "new" adds an account (the sign-in page opens; sign in with the other e-mail).
+#[cfg(desktop)]
+#[tauri::command]
+async fn account_switch(app: AppHandle, id: String) -> Result<String, String> {
+    if !acct_profiles() {
+        return Ok("signout".into());
+    }
+    let mut v = acct_load(&app);
+    let mut id = id.trim().to_lowercase();
+    if id == "new" {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        id = format!("a{}", n % 1_000_000_000_000);
+        let now = n as u64;
+        v["list"].as_array_mut().unwrap().push(serde_json::json!({ "id": id, "email": "", "name": "", "company": "", "at": now }));
+    } else if id != "default" && !v["list"].as_array().unwrap().iter().any(|x| x["id"].as_str() == Some(id.as_str())) {
+        return Err("This account is not in the list.".into());
+    }
+    if !acct_id_ok(&id) {
+        return Err("bad account".into());
+    }
+    v["cur"] = serde_json::json!(id.clone());
+    acct_save(&app, &v)?;
+    SWITCHING.store(true, Ordering::SeqCst);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.destroy();
+    }
+    for _ in 0..100 {
+        if app.get_webview_window("main").is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let r = build_main(&app, &id).or_else(|_| {
+        // if that profile cannot open, come back to the first account so the person is never left without a window
+        let mut v2 = acct_load(&app);
+        v2["cur"] = serde_json::json!("default");
+        let _ = acct_save(&app, &v2);
+        build_main(&app, "default")
+    });
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    SWITCHING.store(false, Ordering::SeqCst);
+    r.map_err(|e| e.to_string())?;
+    show_main(&app);
+    Ok(id)
+}
+
+/// Removes an account from this computer: its sign-in profile is deleted (not the open one; the first account
+/// only leaves the list). Nothing on Eight Voids itself changes.
+#[cfg(desktop)]
+#[tauri::command]
+async fn account_remove(app: AppHandle, id: String) -> Result<(), String> {
+    let id = id.trim().to_lowercase();
+    let mut v = acct_load(&app);
+    if v["cur"].as_str() == Some(id.as_str()) {
+        return Err("Switch to another account first.".into());
+    }
+    v["list"].as_array_mut().unwrap().retain(|x| x["id"].as_str() != Some(id.as_str()));
+    acct_save(&app, &v)?;
+    if let Some(d) = acct_dir(&app, &id) {
+        let root = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("profiles");
+        if d.starts_with(&root) && d != root && d.exists() {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(desktop)]
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -1082,16 +1260,14 @@ fn setup_main(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // 1.4.2: open the synced SharePoint / OneDrive folders before the first page loads
     allow_sync_roots(app.handle());
 
-    // The main window: starts on the Eight Voids sign-in screen.
-    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("Eight Voids")
-        .inner_size(1280.0, 800.0)
-        .min_inner_size(1000.0, 660.0)
-        .center()
-        .maximized(true)
-        .disable_drag_drop_handler()
-        .initialization_script(DESK_JS)
-        .build()?;
+    // The main window: starts on the Eight Voids sign-in screen, with the account used last (1.7.0).
+    {
+        let h = app.handle().clone();
+        let cur = acct_load(&h)["cur"].as_str().unwrap_or("default").to_string();
+        if build_main(&h, &cur).is_err() {
+            build_main(&h, "default")?;
+        }
+    }
 
     // Attachments copied out of Outlook for upload are kept only briefly in the app's own cache folder.
     if let Ok(dir) = app.path().app_cache_dir() {
@@ -1127,10 +1303,11 @@ fn setup_main(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     // Taskbar tray icon with a small menu.
     let open = MenuItem::with_id(app, "open", "Open Eight Voids", true, None::<&str>)?;
+    let accounts = MenuItem::with_id(app, "accounts", "Switch account…", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Desktop settings…", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Eight Voids", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &settings, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &accounts, &settings, &sep, &quit])?;
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().unwrap().clone())
         .tooltip("Eight Voids")
@@ -1141,6 +1318,10 @@ fn setup_main(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             "settings" => {
                 show_main(app);
                 let _ = app.emit("ev-settings", ());
+            }
+            "accounts" => {
+                show_main(app);
+                let _ = app.emit("ev-accounts", ());
             }
             "quit" => app.exit(0),
             _ => {}
@@ -1514,7 +1695,7 @@ pub fn run() {
 
     // Desktop: the Outlook bridge (read only) and in-app updates.
     #[cfg(desktop)]
-    let builder = builder.invoke_handler(tauri::generate_handler![outlook_folders, outlook_read, outlook_aconex, outlook_calendar, outlook_save_atts, outlook_test, update_download, update_install, update_pending, rename_in_folder, trash_in_folder, sync_folders, keep_folders, aconex_open, cache_drives, cache_setup, cache_put, cache_get, cache_has, cache_trim, cache_clear]);
+    let builder = builder.invoke_handler(tauri::generate_handler![outlook_folders, outlook_read, outlook_aconex, outlook_calendar, outlook_save_atts, outlook_test, update_download, update_install, update_pending, rename_in_folder, trash_in_folder, sync_folders, keep_folders, aconex_open, cache_drives, cache_setup, cache_put, cache_get, cache_has, cache_trim, cache_clear, account_list, account_remember, account_switch, account_remove]);
 
     // On Windows, closing the main window keeps Eight Voids running in the tray
     // (like Teams), so notifications still arrive. Quit from the tray menu.
@@ -1550,6 +1731,13 @@ pub fn run() {
 
     let app = builder.build(tauri::generate_context!()).expect("Eight Voids could not start");
     app.run(|_h, _e| {
+        // 1.7.0: switching account closes the window and opens it again – Eight Voids must not quit in between.
+        #[cfg(desktop)]
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = &_e {
+            if code.is_none() && SWITCHING.load(Ordering::SeqCst) {
+                api.prevent_exit();
+            }
+        }
         // Desktop: an update the person chose to install later installs when Eight Voids is quit.
         #[cfg(desktop)]
         update_check_exit(_h, &_e);

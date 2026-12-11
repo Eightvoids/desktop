@@ -24,6 +24,15 @@ The workspace itself (app.eightvoids.com) updates on its own – a new app is on
 
 No project data is stored in this repository.
 
+## Version 1.7.0 – switch account (RWN, Squad A, Eight Voids …)
+- **Switch account**: your profile menu in the workspace › Switch account, the taskbar tray › Switch account…, or Desktop settings › Accounts. The list shows every Eight Voids account used on this computer (name, e-mail, company); one click opens it.
+- Each account keeps its own sign-in in its own browser profile on this computer (Windows: its own WebView2 data folder; Linux: its own WebKit folder). On a Mac, Switch account signs out and you sign in with the other e-mail, so you do not sign in again when you switch. The first account keeps the profile the app always used – nobody is signed out by this update.
+- **Add another account**: the window opens on the sign-in page; sign in with the other e-mail (for example your Squad A address). From then on both stay signed in.
+- **Remove** (two clicks): deletes that account's sign-in profile from this computer only. Nothing changes on Eight Voids itself. The open account cannot be removed.
+- Only the list (e-mail, name, company, last used) is kept in `accounts.json` in the app's settings folder – never a password or a token.
+- Desktop settings (linked folder, notifications, cache) are shared by all accounts on the computer.
+- New commands `account_list`, `account_remember`, `account_switch`, `account_remove` (permissions in `capabilities/default.json`).
+
 ## Version 1.6.1 – a file removed in Eight Voids leaves the SharePoint folder too
 - New command `trash_in_folder`: puts ONE file of a linked folder in the Recycle Bin (Windows) or the Trash (macOS). Eight Voids
   asks for it when the Super Admin removes a project file in the platform. Same checks as renaming: a single file, inside a

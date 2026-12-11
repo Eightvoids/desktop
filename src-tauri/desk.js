@@ -263,6 +263,33 @@
       var x = el('button', 'evd-x', '×'); x.setAttribute('aria-label', 'Close'); x.onclick = function () { ov.remove(); }; h.appendChild(x); box.appendChild(h);
       try { t.app.getVersion().then(function (v) { ver.textContent = 'Version ' + v; }); } catch (e) {}
 
+      /* 1.7.0: accounts on this computer – switch with one click, each keeps its own sign-in */
+      var s0 = el('div', 'evd-s'); s0.appendChild(el('h4', '', 'Accounts'));
+      s0.appendChild(el('p', '', 'Switch between your Eight Voids accounts (for example RWN and Squad A). Each account stays signed in on this computer, so switching takes one click.'));
+      var l0 = el('div', 'evd-acl'); s0.appendChild(l0); box.appendChild(s0);
+      accounts.list().then(function (a) {
+        if (a.profiles === false) { /* Mac: sign out, then sign in with the other e-mail */
+          var rm = el('div', 'evd-row'); rm.appendChild(button('Sign out and switch', function () { ov.remove(); location.href = 'https://app.eightvoids.com/logout.html'; }, true)); l0.appendChild(rm); return;
+        }
+        var cur = a.cur, L = (a.list || []).slice();
+        if (!L.some(function (o) { return o.id === cur; })) L.unshift({ id: cur, email: '', name: '' });
+        L.sort(function (p, q) { return (p.id === cur ? -1 : 0) - (q.id === cur ? -1 : 0) || (q.at || 0) - (p.at || 0); });
+        L.forEach(function (o) {
+          var r = el('div', 'evd-row');
+          r.appendChild(el('span', 'evd-path', (o.name || o.email || 'Account not signed in yet') + (o.email && o.name ? ' · ' + o.email : '') + (o.company ? ' · ' + o.company : '') + (o.id === cur ? '  (open now)' : '')));
+          if (o.id !== cur) {
+            r.appendChild(button('Switch', function () { ov.remove(); accounts.switchTo(o.id).catch(function (e) { toast(String((e && e.message) || e)); }); }, true));
+            r.appendChild(button('Remove', function (ev) {
+              var b = ev.currentTarget; if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = 'Click again to remove'; return; }
+              accounts.remove(o.id).then(openSettings, function (e) { toast(String((e && e.message) || e)); });
+            }));
+          }
+          l0.appendChild(r);
+        });
+        var r = el('div', 'evd-row'); r.appendChild(button('Add another account', function () { ov.remove(); accounts.add().catch(function (e) { toast(String((e && e.message) || e)); }); }));
+        l0.appendChild(r);
+      }).catch(function () { l0.appendChild(el('p', '', 'The account list could not be read.')); });
+
       /* notifications */
       var s1 = el('div', 'evd-s'); s1.appendChild(el('h4', '', 'Notifications'));
       s1.appendChild(el('p', '', 'Eight Voids tells you on your desktop when something needs your attention or your team updates the workspace – even when the window is closed to the taskbar tray.'));
@@ -493,6 +520,40 @@
     clear: function (drive) { return T().core.invoke('cache_clear', { drive: drive || '' }); }
   };
 
+
+  /* ---------- 1.7.0: switch account – each Eight Voids account keeps its own sign-in on this computer ---------- */
+  var accounts = {
+    list: function () { return T().core.invoke('account_list'); },
+    switchTo: function (id) {
+      return T().core.invoke('account_switch', { id: String(id || '') }).then(function (r) {
+        /* macOS older than 14 / no separate profiles: sign out, then sign in with the other account */
+        if (r === 'signout') location.href = '/logout.html?switch=1';
+        return r;
+      });
+    },
+    add: function () { return accounts.switchTo('new'); },
+    remove: function (id) { return T().core.invoke('account_remove', { id: String(id || '') }); },
+    remember: function (o) { return T().core.invoke('account_remember', { email: String(o.email || ''), name: o.name || '', company: o.company || '' }); }
+  };
+  /* the open account tells the app who is signed in (e-mail, name, company) – only that, never a password */
+  function rememberMe() {
+    if (!/^app\./i.test(H)) return;
+    var t = T(); if (!t || !t.core) return;
+    Promise.all([
+      fetch('/.auth/me', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
+      fetch('/api/me', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; })
+    ]).then(function (r) {
+      var cp = r[0] && r[0].clientPrincipal, me = r[1] || {};
+      var email = me.email || (cp && cp.userDetails) || ''; if (!email) return;
+      var name = '';
+      try { (cp.claims || []).forEach(function (c) { if (!name && (c.typ === 'name' || /\/name$/.test(c.typ))) name = c.val; }); } catch (e) {}
+      var cs = me.companies || [], cur = cs.filter(function (c) { return (c.company_id || c.id) === me.company_id; })[0] || cs[0] || {};
+      var comp = cur.company_name || cur.name || '';
+      if (cs.length > 1) comp += ' +' + (cs.length - 1);
+      return accounts.remember({ email: email, name: name, company: comp });
+    }).catch(function () {});
+  }
+
   /* ---------- what the workspace and the tray menu can use ---------- */
   window.evDesktop = {
     isDesktop: true,
@@ -504,14 +565,18 @@
     syncFolders: syncFolders,
     keepFolders: keepFolders,
     openOutside: openOutside,
-    cache: (T() && T().core) ? cache : null
+    cache: (T() && T().core) ? cache : null,
+    accounts: (T() && T().core) ? accounts : null
   };
   function onTray() {
     var t = T(); if (!t || !t.event) return;
     t.event.listen('ev-settings', function () { openSettings(); }).catch(function () {});
+    /* tray › Switch account… opens the account list of the workspace (or the Desktop settings when the workspace is not open) */
+    t.event.listen('ev-accounts', function () { if (window.evAccounts && window.evAccounts.open) window.evAccounts.open(); else openSettings(); }).catch(function () {});
   }
   window.addEventListener('load', function () {
     onTray();
+    setTimeout(rememberMe, 4000);
     if (/^app\./i.test(H)) { setTimeout(function () { ready.then(function () { return checkUpdate(false); }).then(afterTry, afterTry); }, 8000); setInterval(function () { checkUpdate(false); }, 6 * 3600 * 1000); }
     if (!navigator.onLine) offline(true);
     /* 1.4.2: keep the folders linked before (the linked save folder and the project folders the workspace knows) */
