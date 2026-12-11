@@ -263,8 +263,9 @@
       var x = el('button', 'evd-x', '×'); x.setAttribute('aria-label', 'Close'); x.onclick = function () { ov.remove(); }; h.appendChild(x); box.appendChild(h);
       try { t.app.getVersion().then(function (v) { ver.textContent = 'Version ' + v; }); } catch (e) {}
 
-      /* 1.7.0: accounts on this computer – switch with one click, each keeps its own sign-in */
-      var s0 = el('div', 'evd-s'); s0.appendChild(el('h4', '', 'Accounts'));
+      /* 1.7.0: accounts on this computer – switch with one click, each keeps its own sign-in (1.7.1: Super Admin only) */
+      var supOk = false; try { supOk = !!(window.evAccounts && window.evAccounts.allowed && window.evAccounts.allowed()); } catch (e) {}
+      var s0 = el('div', 'evd-s'); if (!supOk) s0.style.display = 'none'; s0.appendChild(el('h4', '', 'Accounts'));
       s0.appendChild(el('p', '', 'Switch between your Eight Voids accounts (for example RWN and Squad A). Each account stays signed in on this computer, so switching takes one click.'));
       var l0 = el('div', 'evd-acl'); s0.appendChild(l0); box.appendChild(s0);
       accounts.list().then(function (a) {
@@ -572,7 +573,7 @@
     var t = T(); if (!t || !t.event) return;
     t.event.listen('ev-settings', function () { openSettings(); }).catch(function () {});
     /* tray › Switch account… opens the account list of the workspace (or the Desktop settings when the workspace is not open) */
-    t.event.listen('ev-accounts', function () { if (window.evAccounts && window.evAccounts.open) window.evAccounts.open(); else openSettings(); }).catch(function () {});
+    t.event.listen('ev-accounts', function () { if (window.evAccounts && window.evAccounts.open) window.evAccounts.open(); else toast('Switch account is for the Super Admin only – open the Eight Voids workspace first.'); }).catch(function () {});
   }
   window.addEventListener('load', function () {
     onTray();

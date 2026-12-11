@@ -24,6 +24,9 @@ The workspace itself (app.eightvoids.com) updates on its own – a new app is on
 
 No project data is stored in this repository.
 
+## Version 1.7.1 – Switch account for the Super Admin only
+- Switch account (profile menu, tray, Desktop settings › Accounts) is shown and works only for a Super Admin of the open company workspace. Others see no button; the tray item says it is for the Super Admin only.
+
 ## Version 1.7.0 – switch account (RWN, Squad A, Eight Voids …)
 - **Switch account**: your profile menu in the workspace › Switch account, the taskbar tray › Switch account…, or Desktop settings › Accounts. The list shows every Eight Voids account used on this computer (name, e-mail, company); one click opens it.
 - Each account keeps its own sign-in in its own browser profile on this computer (Windows: its own WebView2 data folder; Linux: its own WebKit folder). On a Mac, Switch account signs out and you sign in with the other e-mail, so you do not sign in again when you switch. The first account keeps the profile the app always used – nobody is signed out by this update.
