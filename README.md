@@ -24,6 +24,12 @@ The workspace itself (app.eightvoids.com) updates on its own – a new app is on
 
 No project data is stored in this repository.
 
+## 1.8.0 – AI design tools
+- Connections › AI design tools: the app looks only in the known program folders (Program Files\Autodesk, \SketchUp, \Adobe) to see which of Revit, AutoCAD, 3ds Max, SketchUp and Photoshop are installed, and whether the official Autodesk Revit MCP Server add-on is installed.
+- It reads only the names of the AI connectors in Claude desktop's settings (%APPDATA%\Claude\claude_desktop_config.json).
+- "Connect to Claude" adds only the official Revit connector, named "Revit (Eight Voids)" – read-only unless "Allow model changes" is ticked – after a dated backup of Claude's settings in the same folder. "Disconnect" removes only that entry (again with a backup). Restart Claude desktop to load the change.
+- Community connectors (SketchUp, Photoshop, 3ds Max, AutoCAD for Claude) are never added automatically – the page shows their steps and links only.
+
 ## Version 1.7.1 – Switch account for the Super Admin only
 - Switch account (profile menu, tray, Desktop settings › Accounts) is shown and works only for a Super Admin of the open company workspace. Others see no button; the tray item says it is for the Super Admin only.
 

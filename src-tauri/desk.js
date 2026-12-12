@@ -567,7 +567,13 @@
     keepFolders: keepFolders,
     openOutside: openOutside,
     cache: (T() && T().core) ? cache : null,
-    accounts: (T() && T().core) ? accounts : null
+    accounts: (T() && T().core) ? accounts : null,
+    /* 1.8.0: AI design tools – which design programs are installed; connect the official Revit AI connector to Claude desktop */
+    designTools: (T() && T().core) ? {
+      scan: function () { return T().core.invoke('design_tools_scan'); },
+      set: function (tool, on, write) { return T().core.invoke('claude_mcp_set', { tool: tool, on: !!on, write: !!write }); },
+      version: '1.8.0'
+    } : null
   };
   function onTray() {
     var t = T(); if (!t || !t.event) return;

@@ -1149,6 +1149,109 @@ fn build_main(app: &AppHandle, id: &str) -> tauri::Result<()> {
     Ok(())
 }
 
+// ---------- 1.8.0: AI design tools – which design programs are on this computer and connecting the official Revit AI connector to Claude ----------
+// Only fixed, known folders are looked at (Program Files\Autodesk, \SketchUp, \Adobe and Claude's own settings file); nothing else is read.
+// Only the official Autodesk Revit connector can be added to Claude from here (read-only unless the person allows changes), and only
+// under its own name "Revit (Eight Voids)"; Claude's settings file is copied to a dated backup first. Nothing is installed or started.
+#[cfg(desktop)]
+fn dt_list(dir: &std::path::Path, prefix: &str) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with(prefix)).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+#[cfg(desktop)]
+fn dt_pf() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into()))
+}
+#[cfg(desktop)]
+fn dt_claude_cfg() -> Option<std::path::PathBuf> {
+    std::env::var("APPDATA").ok().map(|a| std::path::PathBuf::from(a).join("Claude").join("claude_desktop_config.json"))
+}
+#[cfg(desktop)]
+fn dt_revit_mcp() -> Vec<(String, std::path::PathBuf)> {
+    let ad = dt_pf().join("Autodesk");
+    let mut out = vec![];
+    for n in dt_list(&ad, "Revit 20") {
+        if !n.contains("MCP Server") { continue; }
+        for exe in ["Autodesk.RevitMcpServer.Stdio.exe", "RevitMCPServer.exe"] {
+            let p = ad.join(&n).join(exe);
+            if p.is_file() { out.push((n.clone(), p)); break; }
+        }
+    }
+    out
+}
+#[cfg(desktop)]
+#[tauri::command]
+async fn design_tools_scan() -> Result<serde_json::Value, String> {
+    if !cfg!(windows) { return Ok(serde_json::json!({ "supported": false })); }
+    let pf = dt_pf();
+    let ad = pf.join("Autodesk");
+    let revit: Vec<String> = dt_list(&ad, "Revit 20").into_iter().filter(|n| !n.contains("MCP")).collect();
+    let mcp: Vec<String> = dt_revit_mcp().into_iter().map(|(n, _)| n).collect();
+    let cfg = dt_claude_cfg();
+    let (claude, servers) = match &cfg {
+        Some(p) => {
+            let has_dir = p.parent().map(|d| d.is_dir()).unwrap_or(false);
+            let names: Vec<String> = std::fs::read_to_string(p).ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|j| j.get("mcpServers").and_then(|m| m.as_object()).map(|o| o.keys().cloned().collect()))
+                .unwrap_or_default();
+            (has_dir, names)
+        }
+        None => (false, vec![]),
+    };
+    Ok(serde_json::json!({
+        "supported": true,
+        "revit": revit, "revitMcp": mcp,
+        "autocad": dt_list(&ad, "AutoCAD 20"), "max": dt_list(&ad, "3ds Max 20"),
+        "sketchup": dt_list(&pf.join("SketchUp"), "SketchUp 20"),
+        "photoshop": dt_list(&pf.join("Adobe"), "Adobe Photoshop"),
+        "claude": claude, "claudeServers": servers
+    }))
+}
+#[cfg(desktop)]
+#[tauri::command]
+async fn claude_mcp_set(tool: String, on: bool, write: Option<bool>) -> Result<serde_json::Value, String> {
+    if !cfg!(windows) { return Err("only on Windows".into()); }
+    if tool != "revit" { return Err("only the official Revit connector can be connected from Eight Voids".into()); }
+    let key = "Revit (Eight Voids)";
+    let p = dt_claude_cfg().ok_or("Claude's settings folder was not found")?;
+    let dir = p.parent().ok_or("no folder")?.to_path_buf();
+    if !dir.is_dir() { return Err("Claude desktop is not installed on this computer (no Claude settings folder)".into()); }
+    let old = std::fs::read_to_string(&p).unwrap_or_else(|_| "{}".into());
+    let mut j: serde_json::Value = if old.trim().is_empty() { serde_json::json!({}) } else { serde_json::from_str(&old).map_err(|_| "Claude's settings file could not be read – nothing was changed".to_string())? };
+    if !j.is_object() { return Err("Claude's settings file has an unexpected shape – nothing was changed".into()); }
+    if on {
+        let w = write.unwrap_or(false);
+        let all = dt_revit_mcp();
+        let pick = if w { all.iter().find(|(n, _)| n.contains("Write")) } else { all.iter().find(|(n, _)| n.contains("Read")).or_else(|| all.iter().find(|(n, _)| n.contains("Write"))) };
+        let (n, exe) = pick.ok_or(if w { "the Revit MCP Server Write-Tools add-on is not installed" } else { "the Revit MCP Server add-on is not installed" })?;
+        let args: Vec<&str> = if n.contains("Write") { if w { vec!["--tool-min-permission=Stable"] } else { vec!["--tool-permission=StableReadOnly"] } } else { vec![] };
+        if p.is_file() {
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            std::fs::copy(&p, dir.join(format!("claude_desktop_config.backup-{}.json", secs))).map_err(|e| format!("backup failed – nothing was changed ({})", e))?;
+        }
+        let m = j.as_object_mut().unwrap().entry("mcpServers").or_insert(serde_json::json!({}));
+        if !m.is_object() { return Err("Claude's mcpServers setting has an unexpected shape – nothing was changed".into()); }
+        m.as_object_mut().unwrap().insert(key.into(), serde_json::json!({ "command": exe.to_string_lossy(), "args": args }));
+    } else {
+        let had = j.get("mcpServers").and_then(|m| m.get(key)).is_some();
+        if !had { return Ok(serde_json::json!({ "ok": true, "changed": false })); }
+        if p.is_file() {
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            std::fs::copy(&p, dir.join(format!("claude_desktop_config.backup-{}.json", secs))).map_err(|e| format!("backup failed – nothing was changed ({})", e))?;
+        }
+        if let Some(m) = j.get_mut("mcpServers").and_then(|m| m.as_object_mut()) { m.remove(key); }
+    }
+    let txt = serde_json::to_string_pretty(&j).map_err(|e| e.to_string())?;
+    let tmp = dir.join("claude_desktop_config.eightvoids-tmp.json");
+    std::fs::write(&tmp, txt).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "ok": true, "changed": true, "name": key, "restart": "Quit Claude desktop (tray icon › Quit) and open it again to load the change." }))
+}
+
 #[cfg(desktop)]
 #[tauri::command]
 async fn account_list(app: AppHandle) -> Result<serde_json::Value, String> {
@@ -1695,7 +1798,7 @@ pub fn run() {
 
     // Desktop: the Outlook bridge (read only) and in-app updates.
     #[cfg(desktop)]
-    let builder = builder.invoke_handler(tauri::generate_handler![outlook_folders, outlook_read, outlook_aconex, outlook_calendar, outlook_save_atts, outlook_test, update_download, update_install, update_pending, rename_in_folder, trash_in_folder, sync_folders, keep_folders, aconex_open, cache_drives, cache_setup, cache_put, cache_get, cache_has, cache_trim, cache_clear, account_list, account_remember, account_switch, account_remove]);
+    let builder = builder.invoke_handler(tauri::generate_handler![outlook_folders, outlook_read, outlook_aconex, outlook_calendar, outlook_save_atts, outlook_test, update_download, update_install, update_pending, rename_in_folder, trash_in_folder, sync_folders, keep_folders, aconex_open, cache_drives, cache_setup, cache_put, cache_get, cache_has, cache_trim, cache_clear, account_list, account_remember, account_switch, account_remove, design_tools_scan, claude_mcp_set]);
 
     // On Windows, closing the main window keeps Eight Voids running in the tray
     // (like Teams), so notifications still arrive. Quit from the tray menu.
